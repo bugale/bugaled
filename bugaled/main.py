@@ -25,7 +25,6 @@ RING_LEDS = 24
 class Devices:
     def __init__(self, client: OpenRGBClient) -> None:
         self.client = client
-        self.gpu = client.get_devices_by_name('ASUS ROG STRIX LC 3080Ti O12G GAMING')[0]
         self.mobo = client.get_devices_by_name('ASUS ROG MAXIMUS Z690 EXTREME')[0]
         self.case = client.get_devices_by_name('Corsair 1000D Obsidian')[0]
         self.cpu = client.get_devices_by_name('Corsair Commander Core')[0]
@@ -71,7 +70,6 @@ def get_devices() -> Iterator[Devices]:
 def run() -> None:
     with get_devices() as devices:
         # Hardware-controlled devices
-        devices.gpu.set_mode('rainbow')
         devices.mobo.set_mode('rainbow')
 
         # Software-controlled devices
