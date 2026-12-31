@@ -3,33 +3,58 @@ import tempfile
 import logging
 import sys
 import contextlib
+import json
+import pathlib
 import subprocess
+import threading
 from typing import Iterator
 
+import hid
 import psutil
 from openrgb import OpenRGBClient
 from openrgb.utils import RGBColor
 
 
-CYCLE_TIME = 2
-FPS = 180
-STEPS = int(FPS * CYCLE_TIME)
+CYCLE_TIME = 2.85
+FPS = 60
 CLOCKWISE = True
 
-OPENRGB_PATH = r'C:\Program Files\OpenRGB\OpenRGB.exe'
+OPENRGB_PATH = r'C:\work\OpenRGB\OpenRGB.exe'
+OPENRGB_CONFIG = pathlib.Path(tempfile.gettempdir()) / 'bugaled'
+OPENRGB_IGNORED_DEVICES = ['ASUS ROG ASTRAL LC GeForce RTX 5090 OC', 'Corsair 1000D Obsidian', 'Corsair Lighting Node Core']
+OPENRGB_SETTINGS = {
+    'Detectors': {
+        'hid_safe_mode': True,  # Otherwise the device numbers change when a USB device is unplugged
+        'detectors': {name: False for name in OPENRGB_IGNORED_DEVICES}
+    },
+    'Server': {'legacy_workaround': True}  # Needed for openrgb-python
+}
+CORSAIR_VID = 0x1B1C
+OBSIDIAN_PID = 0x1D00
+LIGHTING_NODE_PID = 0x0C1A
 QLFAN_PARTS = [4, 6, 12, 12]
 OBSIDIAN_LEDS = 22
 RING_LEDS = 24
+HUES = [RGBColor.fromHSV(hue, 100, 100) for hue in range(360)]
 
 
 class Devices:
     def __init__(self, client: OpenRGBClient) -> None:
         self.client = client
-        self.gpu = client.get_devices_by_name('ASUS ROG STRIX LC 3080Ti O12G GAMING')[0]
+
+        # Hardware-controlled devices
         self.mobo = client.get_devices_by_name('ASUS ROG MAXIMUS Z690 EXTREME')[0]
-        self.case = client.get_devices_by_name('Corsair 1000D Obsidian')[0]
+        self.mobo.set_mode('rainbow')
+
+        # Software-controlled devices
         self.cpu = client.get_devices_by_name('Corsair Commander Core')[0]
-        self.nodes = client.get_devices_by_name('Corsair Lighting Node Core')
+        self.cpu.set_mode('direct')
+        for zone in self.cpu.zones[1:-1]:
+            zone.resize(sum(QLFAN_PARTS))
+        self.cpu.zones[-1].resize(sum(QLFAN_PARTS) + RING_LEDS - len(self.cpu.zones[0].colors))  # Adjust for unchangable incorrect ring LED count
+        assert len(self.cpu.colors) == RING_LEDS + sum(QLFAN_PARTS) * 6
+        [self.case] = hid.enumerate(CORSAIR_VID, OBSIDIAN_PID)
+        self.nodes = hid.enumerate(CORSAIR_VID, LIGHTING_NODE_PID)
         assert len(self.nodes) >= 2
 
 
@@ -44,7 +69,10 @@ def get_devices() -> Iterator[Devices]:
                 logging.exception('Failed to kill OpenRGB')
     except Exception:
         logging.exception('Failed to kill OpenRGB')
-    proc = subprocess.Popen([OPENRGB_PATH, '--server'], stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding='utf-8')
+    OPENRGB_CONFIG.mkdir(exist_ok=True)
+    (OPENRGB_CONFIG / 'OpenRGB.json').write_text(json.dumps(OPENRGB_SETTINGS), encoding='utf-8')
+    command = [OPENRGB_PATH, '--server', '--config', str(OPENRGB_CONFIG)]
+    proc = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         devices = None
         for _ in range(60):
@@ -60,57 +88,60 @@ def get_devices() -> Iterator[Devices]:
     finally:
         try:
             proc.kill()
-            proc.wait()
-            assert proc.stdout
-            assert proc.stderr
-            logging.info('OpenRGB exited with code %d, %s%s', proc.returncode, proc.stdout.read(), proc.stderr.read())
+            logging.info('OpenRGB exited with code %d', proc.wait())
         except Exception:
             logging.exception('Failed to kill OpenRGB')
 
 
+def hue_range(length: int) -> list[int]:
+    return [i * 360 // length for i in range(length)]
+
+
+def rainbow(hues: list[int]) -> list[RGBColor]:
+    shift = int(time.perf_counter() / CYCLE_TIME * 360)
+    return [HUES[(hue - shift if CLOCKWISE else hue + shift) % 360] for hue in hues]
+
+
+def send_to_node(node: hid.device, *packet: int) -> None:
+    while node.read(16):  # Skip replies to other programs
+        pass
+    # A node that gets a packet before it replied to the last one can hang until its USB port is reset
+    if node.write([0, *packet]) < 0 or not node.read(16, 1000):
+        raise OSError(f'No reply: {node.error()}')
+
+
+def set_node_colors(node: hid.device, colors: list[RGBColor]) -> None:
+    send_to_node(node, 0x38, 0, 2)  # Software mode
+    for start in range(0, len(colors), 50):
+        part = colors[start:start + 50]
+        for channel, values in enumerate(zip(*((color.red, color.green, color.blue) for color in part))):
+            send_to_node(node, 0x32, 0, start, len(part), channel, *values)
+    send_to_node(node, 0x33, 0xFF)  # Show the colors
+
+
+def drive_node(path: bytes, hues: list[int]) -> None:
+    while True:
+        node = hid.device()
+        try:
+            node.open_path(path)
+            node.set_nonblocking(1)
+            while True:
+                set_node_colors(node, rainbow(hues))
+        except Exception:
+            logging.exception('Failed to drive %s', path)
+        node.close()
+        time.sleep(60)
+
+
 def run() -> None:
     with get_devices() as devices:
-        # Hardware-controlled devices
-        devices.gpu.set_mode('rainbow')
-        devices.mobo.set_mode('rainbow')
-
-        # Software-controlled devices
-        devices.case.set_mode('direct')
-        devices.case.zones[0].resize(OBSIDIAN_LEDS)
-        devices.case.zones[1].resize(0)
-        devices.cpu.set_mode('direct')
-        for zone in devices.cpu.zones[1:-1]:
-            zone.resize(sum(QLFAN_PARTS))
-        devices.cpu.zones[-1].resize(sum(QLFAN_PARTS) + RING_LEDS - len(devices.cpu.zones[0].colors))  # Adjust for unchangable incorrect ring LED count
-        for node in devices.nodes:
-            node.set_mode('direct')
-            node.zones[0].resize(sum(QLFAN_PARTS) * 6)
-            node.zones[1].resize(0)
-
-        def float_range(length: int) -> list[float]:
-            return [i / length for i in range(length)]
-
-        def rgb_from_float(flt: float) -> RGBColor:
-            return RGBColor.fromHSV(int(flt * 360) % 360, 100, 100)
-
-        ql_float_range: list[float] = sum((float_range(part) for part in QLFAN_PARTS), [])
-        ranges = [
-            (devices.case, float_range(len(devices.case.colors))),
-            (devices.cpu, float_range(RING_LEDS) + ql_float_range * 6)
-        ] + [(node, ql_float_range * 6) for node in devices.nodes]
-
-        steps = [[(device, [rgb_from_float(f + i / STEPS) for f in range_]) for device, range_ in ranges] for i in list(range(STEPS))[::-1 if CLOCKWISE else 1]]
-
+        ql_hues: list[int] = sum((hue_range(part) for part in QLFAN_PARTS), [])
+        for node, hues in [(devices.case, hue_range(OBSIDIAN_LEDS))] + [(node, ql_hues * 6) for node in devices.nodes]:
+            threading.Thread(target=drive_node, args=(node['path'], hues), daemon=True).start()
         while True:
-            start = time.time()
-            for device, _ in ranges:
-                device.update()
-            for i in range(STEPS):
-                for device, range_ in steps[i]:
-                    device.set_colors(range_)
-                time_to_sleep = (start + (i * CYCLE_TIME) / STEPS) - time.time()
-                if time_to_sleep > 0.01:
-                    time.sleep(time_to_sleep)
+            # Do not wait for a reply here, sometimes OpenRGB does not send one
+            devices.cpu.set_colors(rainbow(hue_range(RING_LEDS) + ql_hues * 6), fast=True)
+            time.sleep(1 / FPS)
 
 
 def main() -> None:
